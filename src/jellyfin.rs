@@ -40,9 +40,10 @@ pub struct Server {
 
 /// Row contents: (id, label). Libraries follow as "view:<id>", music
 /// libraries as "music:<id>" (square album cards).
-pub const COLLECTIONS: [(&str, &str); 4] = [
+pub const COLLECTIONS: [(&str, &str); 5] = [
     ("resume", "Continue watching"),
     ("nextup", "Next up"),
+    ("continue", "Continue watching & Next up"),
     ("latest", "Recently added"),
     ("albums", "Recently added albums"),
 ];
@@ -499,6 +500,7 @@ fn collection_items(
             format!("/UserItems/Resume?userId={user}&MediaTypes=Video&Limit={limit}&{FIELDS}")
         }
         "nextup" => format!("/Shows/NextUp?userId={user}&Limit={limit}&{FIELDS}"),
+        "continue" => return continue_items(agent, link, limit),
         "latest" => format!(
             "/Items/Latest?userId={user}&IncludeItemTypes=Movie,Series&Limit={limit}&{FIELDS}"
         ),
@@ -521,6 +523,115 @@ fn collection_items(
         }
     };
     list(get(agent, link, &path))
+}
+
+/// Continue watching and Next up in one row, merged as Litefin does without
+/// its server plugin: titles in progress, then next episodes not started yet,
+/// most recently watched first. A Next up episode counts from when its series'
+/// furthest-watched episode was played, so rewatching an older one does not
+/// move the series up.
+fn continue_items(agent: &ureq::Agent, link: &JellyfinLink, limit: usize) -> Vec<Value> {
+    let user = &link.user_id;
+    let fields =
+        "Fields=PrimaryImageAspectRatio,DateCreated&EnableImageTypes=Primary,Backdrop,Thumb";
+    let resume = list(get(
+        agent,
+        link,
+        &format!("/UserItems/Resume?userId={user}&MediaTypes=Video&Limit={limit}&{fields}"),
+    ));
+    let next = list(get(
+        agent,
+        link,
+        &format!("/Shows/NextUp?userId={user}&Limit={limit}&{fields}"),
+    ));
+    let mut watched = BTreeMap::new();
+    for series in next.iter().map(|e| text(e, "SeriesId")) {
+        if series.is_empty() || watched.contains_key(&series) {
+            continue;
+        }
+        // Highest season and episode first; specials (season 0) do not count.
+        let last = list(get(
+            agent,
+            link,
+            &format!(
+                "/Items?userId={user}&ParentId={series}&Recursive=true&IncludeItemTypes=Episode\
+                 &IsPlayed=true&SortBy=ParentIndexNumber,IndexNumber&SortOrder=Descending\
+                 &EnableImages=false&Limit=1"
+            ),
+        ))
+        .into_iter()
+        .next()
+        .filter(|e| e.get("ParentIndexNumber").and_then(Value::as_i64) != Some(0))
+        .map(|e| played_date(&e))
+        .unwrap_or_default();
+        watched.insert(series, last);
+    }
+    merge_continue(resume, next, &watched)
+}
+
+/// `UserData.LastPlayedDate` to the second ("2026-11-08T13:05:42"), which
+/// sorts as text; empty when never played.
+fn played_date(item: &Value) -> String {
+    item.get("UserData")
+        .and_then(|d| d.get("LastPlayedDate"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(19)
+        .collect()
+}
+
+/// The merged row: playable items only, without anything watched; Next up
+/// episodes already started are left to their Continue watching entry. Sorted
+/// newest activity first: an item in progress by when it was paused, a Next up
+/// episode by its series' furthest-watched episode (`watched`, series id →
+/// date), else when it was added.
+pub fn merge_continue(
+    resume: Vec<Value>,
+    next: Vec<Value>,
+    watched: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let playable = |item: &Value| {
+        !matches!(text(item, "Type").as_str(), "Series" | "Season")
+            && item.get("IsFolder").and_then(Value::as_bool) != Some(true)
+            && !played(item).0
+    };
+    let started = |item: &Value| {
+        item.get("UserData")
+            .and_then(|d| d.get("PlaybackPositionTicks"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0
+    };
+    let mut merged: Vec<(String, Value)> = vec![];
+    let in_progress = resume.into_iter().filter(|i| playable(i)).map(|i| {
+        let date = played_date(&i);
+        (date, i)
+    });
+    let upcoming = next
+        .into_iter()
+        .filter(|i| playable(i) && !started(i))
+        .map(|i| {
+            let date = watched
+                .get(&text(&i, "SeriesId"))
+                .filter(|d| !d.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    Some(played_date(&i))
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or_else(|| text(&i, "DateCreated").chars().take(19).collect())
+                });
+            (date, i)
+        });
+    for (date, item) in in_progress.chain(upcoming) {
+        let id = text(&item, "Id");
+        if !id.is_empty() && merged.iter().all(|(_, m)| text(m, "Id") != id) {
+            merged.push((date, item));
+        }
+    }
+    // Stable: equal dates keep Continue watching before Next up.
+    merged.sort_by(|a, b| b.0.cmp(&a.0));
+    merged.into_iter().map(|(_, item)| item).collect()
 }
 
 /// (Jellyfin id, title) the card shows: an episode opens its series.
@@ -662,13 +773,25 @@ pub fn library_page(
             )
         }
     };
-    let body = get(&agent, link, &path)?;
-    let total = body
-        .get("TotalRecordCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    // The merged row is one list, shown on a single page.
+    let (found, total) = if collection == "continue" && query.is_empty() {
+        let found = if page <= 1 {
+            continue_items(&agent, link, LIBRARY_PAGE)
+        } else {
+            vec![]
+        };
+        let total = found.len();
+        (found, total)
+    } else {
+        let body = get(&agent, link, &path)?;
+        let total = body
+            .get("TotalRecordCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        (list(Some(body)), total)
+    };
     let mut items: Vec<(i64, String, String)> = vec![];
-    for item in list(Some(body)) {
+    for item in found {
         let (item, title) = card_target(&item);
         let id = card_id(&item);
         if item.is_empty() || items.iter().any(|i| i.0 == id) {
@@ -1283,6 +1406,82 @@ fn play(reply: &mpsc::Sender<Response>, link: &JellyfinLink, request: PlayReques
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(
+        id: &str,
+        kind: &str,
+        series: &str,
+        played_at: &str,
+        ticks: i64,
+        played: bool,
+    ) -> Value {
+        json!({"Id": id, "Type": kind, "SeriesId": series, "DateCreated": "2020-01-01T00:00:00.0000000Z",
+            "UserData": {"LastPlayedDate": played_at, "PlaybackPositionTicks": ticks, "Played": played}})
+    }
+
+    #[test]
+    fn merged_row_interleaves_by_last_activity_and_skips_what_is_done() {
+        let resume = vec![
+            entry(
+                "movie",
+                "Movie",
+                "",
+                "2026-11-05T20:00:00.1234567Z",
+                10,
+                false,
+            ),
+            entry(
+                "ep-dark",
+                "Episode",
+                "dark",
+                "2026-11-07T21:00:00Z",
+                10,
+                false,
+            ),
+            entry("old-series", "Series", "", "2026-11-08T00:00:00Z", 0, false),
+            entry("done", "Movie", "", "2026-11-08T00:00:00Z", 10, true),
+        ];
+        let next = vec![
+            // Started: already in Continue watching.
+            entry("ep-dark", "Episode", "dark", "", 10, false),
+            entry("ep-severance", "Episode", "severance", "", 0, false),
+            entry("ep-andor", "Episode", "andor", "", 0, false),
+            entry("ep-new", "Episode", "new", "", 0, false),
+        ];
+        let watched = BTreeMap::from([
+            ("severance".to_owned(), "2026-11-06T18:00:00".to_owned()),
+            ("andor".to_owned(), "2026-11-01T18:00:00".to_owned()),
+        ]);
+        let ids: Vec<String> = merge_continue(resume, next, &watched)
+            .iter()
+            .map(|i| text(i, "Id"))
+            .collect();
+        // A series never watched (ep-new) falls back to when it was added.
+        assert_eq!(
+            ids,
+            ["ep-dark", "ep-severance", "movie", "ep-andor", "ep-new"]
+        );
+    }
+
+    #[test]
+    fn merged_row_is_empty_without_anything_to_continue() {
+        assert!(merge_continue(vec![], vec![], &BTreeMap::new()).is_empty());
+        let finished = vec![entry("a", "Movie", "", "2026-11-01T00:00:00Z", 0, true)];
+        assert!(merge_continue(finished, vec![], &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn played_dates_compare_to_the_second() {
+        let at = |date: &str| played_date(&json!({"UserData": {"LastPlayedDate": date}}));
+        assert_eq!(at("2026-11-08T13:05:42.1234567Z"), "2026-11-08T13:05:42");
+        assert_eq!(at("2026-11-08T13:05:42Z"), "2026-11-08T13:05:42");
+        assert_eq!(played_date(&json!({})), "");
+    }
+
+    #[test]
+    fn the_merged_row_is_offered_with_the_other_jellyfin_rows() {
+        assert!(COLLECTIONS.contains(&("continue", "Continue watching & Next up")));
+    }
 
     /// Real LAN: `cargo test discover_lan -- --ignored --nocapture`.
     #[test]
