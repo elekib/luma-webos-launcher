@@ -390,6 +390,27 @@ initialized from normal choices once. Favoriting test cards exercises long Home 
 changing normal favorites. Ctrl+C then a normal launch restores real inventory/preferences.
 The placeholder cards are never a fallback for an inventory failure.
 
+## Jellyfin external player
+
+Each Jellyfin stack's options include **Play with**: Luma Player (default), Litefin
+(`org.litefin.app`) or Jellyfin (`org.jellyfin.webos`). The choice is one account-wide
+`jellyfin_player` preference, kept when signing out; an empty or unlisted ID plays in Luma Player.
+Back from the list returns to the Play with row. Plex always uses Luma Player.
+
+With Litefin, Play/Resume asks the Jellyfin worker for Litefin's official launch params
+([MoazSalem/litefin#711](https://github.com/MoazSalem/litefin/pull/711), Litefin 2.12.0+) and
+launches `{"itemId": "…", "play": true, "tmdbId": 603, "mediaType": "movie"|"tv", "title": "…"}`.
+`itemId` is the episode the title card shows (Play · S1 E5, or the episode row pressed); a series
+with no episode known, a season, a movie or an episode goes as its own id, and Litefin's quick play
+picks a series' or season's Next Up. Litefin plays it from its saved position with Home as the Back
+step, and opens the item's details page if it can't be played. When the profile can't see the item,
+and in Litefin before 2.12.0, the TMDB part opens the title's details page (an episode or season
+sends its series'); without either, Litefin opens as usual. An id outside Litefin's
+`^[A-Za-z0-9-]{1,64}$` is not sent. The official Jellyfin app reads no launch params and is
+opened without any. No server address or token is passed to either app. Returning to Luma refreshes
+the open title card's watch progress, as after Luma Player. A missing app reports "Litefin is not
+installed".
+
 ## Storage, weather and languages
 
 TV preferences live in an app-owned persistent directory outside the installed executable's

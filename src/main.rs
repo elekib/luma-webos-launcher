@@ -432,10 +432,19 @@ fn effects(
             Effect::MediaPlay(request) if jellyfin::owns(request.id) => {
                 if !state.launching {
                     state.launching = true;
-                    jellyfin_service().send(jellyfin::Command::Play(
-                        state.preferences.jellyfin.clone(),
-                        request,
-                    ));
+                    let link = state.preferences.jellyfin.clone();
+                    match jellyfin::external_player(&state.preferences.jellyfin_player) {
+                        // Back in Luma, the title card reads the new watch time.
+                        Some(jellyfin::LITEFIN_ID) => {
+                            state.web_player_item = Some(request.id);
+                            jellyfin_service().send(jellyfin::Command::External(link, request));
+                        }
+                        Some(app) => {
+                            state.web_player_item = Some(request.id);
+                            platform.send(Request::LaunchWith(app.to_owned(), None));
+                        }
+                        None => jellyfin_service().send(jellyfin::Command::Play(link, request)),
+                    }
                 }
             }
             Effect::MediaPlay(_) => state.notify("Unknown media source"),
@@ -1058,6 +1067,10 @@ fn jellyfin_tick(state: &mut State, preferences_path: &std::path::Path, platform
             jellyfin::Response::Views(views) => state.jellyfin_views = views,
             jellyfin::Response::Details(detail) => state.media_detail(*detail),
             jellyfin::Response::Album(album) => state.album_details(*album),
+            jellyfin::Response::External(params) => {
+                // Without a TV the launch is a no-op, as with Luma Player.
+                platform.send(Request::LaunchWith(jellyfin::LITEFIN_ID.to_owned(), params));
+            }
             jellyfin::Response::Play(mut request) => {
                 state.launching = false;
                 // Albums play in the background; the album card stays open.
@@ -2798,6 +2811,12 @@ fn run() -> Result<(), String> {
                             eprintln!("{error}");
                             if error == platform::INSTALL_PLAYER_MESSAGE {
                                 state.notify(platform::INSTALL_PLAYER_MESSAGE);
+                            } else if error == platform::APP_NOT_INSTALLED {
+                                state.web_player_item = None;
+                                state.notify(format!(
+                                    "{} is not installed",
+                                    jellyfin::player_name(&state.preferences.jellyfin_player)
+                                ));
                             } else {
                                 state.notify(state.preferences.language.t("appOpenError"));
                             }

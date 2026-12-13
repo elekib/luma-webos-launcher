@@ -40,6 +40,8 @@ pub enum Request {
     /// Open Luma's web player app with these launch parameters. They hold
     /// signed URLs and a token, so they are never logged.
     WebPlayer(Value),
+    /// Open another app, with launch params when it reads them.
+    LaunchWith(String, Option<Value>),
     /// Read root features, after applying a change when one is given.
     Root(Option<RootSet>),
     /// Which HDMI ports carry a picture right now.
@@ -109,14 +111,7 @@ impl Platform {
                         )
                         .map(|_| ())
                         .map_err(|launch_error| {
-                            if player_not_installed(&launch_error)
-                                || call(
-                                    "luna://com.webos.applicationManager/getAppInfo",
-                                    json!({"id": WEB_PLAYER_ID}),
-                                )
-                                .err()
-                                .is_some_and(|error| player_not_installed(&error))
-                            {
+                            if app_missing(WEB_PLAYER_ID, &launch_error) {
                                 INSTALL_PLAYER_MESSAGE.to_owned()
                             } else {
                                 launch_error
@@ -124,6 +119,25 @@ impl Platform {
                         })
                     } else {
                         Ok(())
+                    }),
+                    Request::LaunchWith(id, params) => Response::Launched(if !webos {
+                        Ok(())
+                    } else if !valid_app_id(&id) {
+                        Err("Invalid application identifier".into())
+                    } else {
+                        let mut payload = json!({ "id": id });
+                        if let Some(params) = params {
+                            payload["params"] = params;
+                        }
+                        call("luna://com.webos.applicationManager/launch", payload)
+                            .map(|_| ())
+                            .map_err(|launch_error| {
+                                if app_missing(&id, &launch_error) {
+                                    APP_NOT_INSTALLED.to_owned()
+                                } else {
+                                    launch_error
+                                }
+                            })
                     }),
                     Request::MoonlightLaunch(link, id) => Response::Launched(if webos {
                         call("luna://com.webos.applicationManager/launch",
@@ -177,6 +191,21 @@ impl Platform {
 /// Luma's own player: a small web app around the TV's web video element.
 pub const WEB_PLAYER_ID: &str = "com.denisefremov.luma.player";
 pub const INSTALL_PLAYER_MESSAGE: &str = "Install Luma Player from Homebrew Channel";
+
+/// A `LaunchWith` app that is not on this TV.
+pub const APP_NOT_INSTALLED: &str = "App not installed";
+
+/// Whether a failed launch means the app is missing. A getAppInfo preflight may
+/// need extra permissions even when launching works, so it is only asked after.
+fn app_missing(id: &str, launch_error: &str) -> bool {
+    player_not_installed(launch_error)
+        || call(
+            "luna://com.webos.applicationManager/getAppInfo",
+            json!({ "id": id }),
+        )
+        .err()
+        .is_some_and(|error| player_not_installed(&error))
+}
 
 // webOS versions use slightly different texts for unknown application IDs.
 fn player_not_installed(error: &str) -> bool {

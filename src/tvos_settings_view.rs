@@ -2207,8 +2207,10 @@ fn stack_config(out: &mut Scene, state: &State, assets: &Assets, i: usize) {
                 state.preferences.jellyfin.user_name, state.preferences.jellyfin.server_name
             )
         };
+        let player = crate::jellyfin::player_name(&state.preferences.jellyfin_player);
+        let play_with = jellyfin;
         let jellyfin = jellyfin || stack.source == "plex";
-        let rows = [
+        let mut rows = vec![
             (
                 if jellyfin { "Row" } else { "Category" },
                 Some(category.as_str()),
@@ -2233,6 +2235,12 @@ fn stack_config(out: &mut Scene, state: &State, assets: &Assets, i: usize) {
             },
             ("Remove", None, false),
         ];
+        if play_with {
+            rows.insert(
+                crate::stacks::PLAY_WITH_OPTION,
+                ("Play with", Some(player), true),
+            );
+        }
         for (k, (name, value, chevron)) in rows.into_iter().enumerate() {
             cell(
                 out,
@@ -2289,7 +2297,8 @@ fn stack_config(out: &mut Scene, state: &State, assets: &Assets, i: usize) {
     }
 }
 
-/// Choice list of one stack option: 0 collection, 1 type, 2 card shape.
+/// Choice list of one stack option: 0 collection, 1 type, 2 card shape,
+/// 3 Jellyfin player.
 fn stack_choices(out: &mut Scene, state: &State, assets: &Assets, i: usize, mode: u8) {
     use crate::stacks::CardShape;
     let Some(stack) = state.preferences.stacks.get(i) else {
@@ -2308,7 +2317,26 @@ fn stack_choices(out: &mut Scene, state: &State, assets: &Assets, i: usize, mode
     );
     out.settings_sidebar_range = start..out.draw.len();
     clip_list(out);
-    if mode == 2 {
+    if mode == 3 {
+        let saved = crate::jellyfin::player_name(&state.preferences.jellyfin_player);
+        for (k, (id, name)) in crate::jellyfin::PLAYERS.iter().enumerate() {
+            cell(
+                out,
+                state,
+                assets,
+                Target::StackPick(k),
+                scrolled_cell(state, k),
+                CellContent {
+                    name,
+                    value: Some(if id.is_empty() { "Default" } else { id }),
+                    desc: None,
+                    chevron: false,
+                    checked: saved == *name,
+                    partial: false,
+                },
+            );
+        }
+    } else if mode == 2 {
         for (k, choice) in CardShape::ALL.iter().enumerate() {
             cell(
                 out,
@@ -2479,6 +2507,7 @@ pub(super) fn render(out: &mut Scene, state: &State, assets: &Assets) {
         SettingsLevel::StackConfig(i) => stack_config(out, state, assets, i),
         SettingsLevel::StackCollection(i) => stack_choices(out, state, assets, i, 0),
         SettingsLevel::StackShape(i) => stack_choices(out, state, assets, i, 2),
+        SettingsLevel::StackPlayer(i) => stack_choices(out, state, assets, i, 3),
         SettingsLevel::WallpaperVideos => videos(out, state, assets),
         SettingsLevel::WallpaperCategory(group) => category(out, state, assets, group),
         SettingsLevel::WallpaperType => {

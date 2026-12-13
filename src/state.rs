@@ -256,6 +256,8 @@ pub enum SettingsLevel {
     StackCollection(usize),
     /// Content type of a stack (movies, series, …).
     StackShape(usize),
+    /// App that plays a Jellyfin stack's titles.
+    StackPlayer(usize),
     /// Settings › Widgets and its pages.
     Widgets(crate::widgets::SettingsPage),
 }
@@ -962,6 +964,15 @@ impl State {
     pub fn server_linked(&mut self, i: usize) {
         self.settings_level = SettingsLevel::Section;
         self.settings_push(SettingsLevel::StackConfig(i), Target::StackOpt(0));
+    }
+
+    /// Row of the saved Play with choice. Only listed apps are used, so an
+    /// unknown saved ID plays in Luma Player, as row 0 shows.
+    pub fn jellyfin_player_index(&self) -> usize {
+        crate::jellyfin::PLAYERS
+            .iter()
+            .position(|p| p.0 == self.preferences.jellyfin_player)
+            .unwrap_or(0)
     }
 
     pub fn jellyfin_reset(&mut self) {
@@ -1770,6 +1781,7 @@ impl State {
                         .get(i)
                         .map_or(0, |s| s.shape.index()),
                 ),
+                SettingsLevel::StackPlayer(_) => Target::StackPick(self.jellyfin_player_index()),
                 SettingsLevel::WallpaperVideos => Target::VideoSource(1),
                 SettingsLevel::WallpaperCategory(group) => crate::video_catalog::groups(0)
                     .get(group)
@@ -1881,6 +1893,7 @@ impl State {
                                 | SettingsLevel::UiResolution
                                 | SettingsLevel::StackCollection(_)
                                 | SettingsLevel::StackShape(_)
+                                | SettingsLevel::StackPlayer(_)
                         )
                         || self.section == STACKS_SECTION
                         || self.section == SMARTHOME_SECTION)
@@ -1909,6 +1922,7 @@ impl State {
                                 | SettingsLevel::UiResolution
                                 | SettingsLevel::StackCollection(_)
                                 | SettingsLevel::StackShape(_)
+                                | SettingsLevel::StackPlayer(_)
                         )
                         || self.section == STACKS_SECTION
                         || self.section == SMARTHOME_SECTION)
@@ -2683,6 +2697,7 @@ impl State {
                         i,
                         match self.settings_level {
                             SettingsLevel::StackShape(_) => crate::stacks::CardShape::ALL.len(),
+                            SettingsLevel::StackPlayer(_) => crate::jellyfin::PLAYERS.len(),
                             SettingsLevel::StackCollection(s) => {
                                 crate::stacks::collection_choices(self, s).len()
                             }
@@ -3860,6 +3875,19 @@ impl State {
                 if crate::stacks::compact(&self.preferences.stacks[i].source) {
                     let jellyfin = self.preferences.stacks[i].source == "jellyfin";
                     let plex = self.preferences.stacks[i].source == "plex";
+                    // Jellyfin's Play with row sits before Sign out and Remove.
+                    let option = match option {
+                        crate::stacks::PLAY_WITH_OPTION if jellyfin => {
+                            let pick = self.jellyfin_player_index();
+                            self.settings_push(
+                                SettingsLevel::StackPlayer(i),
+                                Target::StackPick(pick),
+                            );
+                            return vec![];
+                        }
+                        o if jellyfin && o > crate::stacks::PLAY_WITH_OPTION => o - 1,
+                        o => o,
+                    };
                     match option {
                         0 => {
                             let pick = crate::stacks::collection_choices(self, i)
@@ -4035,6 +4063,16 @@ impl State {
                                     2
                                 },
                             ),
+                        );
+                        return vec![Effect::Save];
+                    }
+                    SettingsLevel::StackPlayer(i) => {
+                        if let Some((id, _)) = crate::jellyfin::PLAYERS.get(pick) {
+                            self.preferences.jellyfin_player = (*id).to_owned();
+                        }
+                        self.settings_pop(
+                            SettingsLevel::StackConfig(i),
+                            Target::StackOpt(crate::stacks::PLAY_WITH_OPTION),
                         );
                         return vec![Effect::Save];
                     }
@@ -4964,6 +5002,10 @@ impl State {
                 SettingsLevel::StackCollection(i) => {
                     self.settings_pop(SettingsLevel::StackConfig(i), Target::StackOpt(0))
                 }
+                SettingsLevel::StackPlayer(i) => self.settings_pop(
+                    SettingsLevel::StackConfig(i),
+                    Target::StackOpt(crate::stacks::PLAY_WITH_OPTION),
+                ),
                 SettingsLevel::StackShape(i) => self.settings_pop(
                     SettingsLevel::StackConfig(i),
                     Target::StackOpt(

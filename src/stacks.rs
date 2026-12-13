@@ -127,12 +127,15 @@ pub fn compact(source: &str) -> bool {
     matches!(source, "moonlight" | "jellyfin" | "plex")
 }
 pub fn option_count(source: &str) -> usize {
-    if source == "moonlight" {
-        7
-    } else {
-        OPTION_COUNT
+    match source {
+        "moonlight" => 7,
+        // Play with follows Move down.
+        "jellyfin" => OPTION_COUNT + 1,
+        _ => OPTION_COUNT,
     }
 }
+/// Jellyfin's Play with row; Sign out and Remove follow it.
+pub const PLAY_WITH_OPTION: usize = 5;
 
 /// Every "what" choice: the fixed ones, then bookmark folders and collections
 /// (id, label) from the linked account.

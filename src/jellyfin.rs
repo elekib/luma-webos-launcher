@@ -68,6 +68,9 @@ pub enum Command {
     Views(JellyfinLink),
     Details(JellyfinLink, i64),
     Play(JellyfinLink, PlayRequest),
+    /// Litefin's launch params for a title (Settings › Stacks › Play with),
+    /// answered as `Response::External`; None opens Litefin without a title.
+    External(JellyfinLink, PlayRequest),
     /// Songs and cover of an album card.
     Album(JellyfinLink, i64),
     /// Play an album card from this song, in order or shuffled.
@@ -83,6 +86,7 @@ pub enum Response {
     Views(Vec<(String, String)>),
     Details(Box<Detail>),
     Play(Box<crate::player::OpenRequest>),
+    External(Option<Value>),
     Album(Box<crate::state::album::Album>),
 }
 
@@ -117,6 +121,9 @@ impl Service {
                     }
                     Command::Details(link, id) => details(&reply, &cache, &link, id),
                     Command::Play(link, request) => play(&reply, &link, request),
+                    Command::External(link, request) => {
+                        let _ = reply.send(Response::External(external(&link, &request)));
+                    }
                     Command::Album(link, id) => album(&reply, &cache, &link, id),
                     Command::PlayAlbum(link, id, start, shuffle) => {
                         play_album(&reply, &link, id, start, shuffle)
@@ -132,6 +139,31 @@ impl Service {
     pub fn send(&self, command: Command) {
         let _ = self.sender.lock().unwrap().send(command);
     }
+}
+
+/// Litefin: plays an item from `{itemId, play}` launch params (2.12.0+), and
+/// opens a title from `{tmdbId, mediaType, title}`.
+pub const LITEFIN_ID: &str = "org.litefin.app";
+/// The official Jellyfin app: reads no launch params, so it only opens.
+pub const JELLYFIN_APP_ID: &str = "org.jellyfin.webos";
+/// Settings › Stacks › Play with: (app ID, name). The empty ID is Luma Player.
+pub const PLAYERS: [(&str, &str); 3] = [
+    ("", "Luma Player"),
+    (LITEFIN_ID, "Litefin"),
+    (JELLYFIN_APP_ID, "Jellyfin"),
+];
+
+/// Name of the saved Play with choice; an unknown ID is Luma Player.
+pub fn player_name(id: &str) -> &'static str {
+    PLAYERS.iter().find(|p| p.0 == id).unwrap_or(&PLAYERS[0]).1
+}
+
+/// The listed external app the saved choice names; None plays in Luma Player.
+pub fn external_player(id: &str) -> Option<&'static str> {
+    PLAYERS
+        .iter()
+        .map(|p| p.0)
+        .find(|p| !p.is_empty() && *p == id)
 }
 
 /// Jellyfin ids are GUID strings; the title card and the player key items by
@@ -1104,6 +1136,99 @@ fn hls_url(link: &JellyfinLink, item: &str, source: &str, session: &str) -> Stri
     )
 }
 
+/// Litefin (2.12.0+) plays the episode the title card shows. A series with no
+/// episode chosen, a season, a movie or an episode is sent as is: Litefin's
+/// quick play resolves series and seasons to their Next Up and resumes a saved
+/// position. Older versions find the title by its TMDB id, so episodes and
+/// seasons send their series'. Without the server Litefin opens on its own Home.
+fn external(link: &JellyfinLink, request: &PlayRequest) -> Option<Value> {
+    let agent = agent();
+    let guid = item_of(request.id)?;
+    let item = get(
+        &agent,
+        link,
+        &format!("/Items/{guid}?userId={}", link.user_id),
+    )?;
+    let kind = text(&item, "Type");
+    let target = match request.episode {
+        Some(wanted) if kind == "Series" => {
+            let list = episodes(&agent, link, &guid);
+            pick_episode(&list, Some(wanted)).map(|i| text(&list[i], "Id"))
+        }
+        _ => Some(text(&item, "Id")),
+    }
+    .filter(|id| !id.is_empty());
+    let series = match kind.as_str() {
+        "Episode" | "Season" => Some(text(&item, "SeriesId"))
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                get(
+                    &agent,
+                    link,
+                    &format!("/Items/{id}?userId={}", link.user_id),
+                )
+            }),
+        _ => None,
+    };
+    launch_params(
+        target.as_deref(),
+        litefin_params(series.as_ref().unwrap_or(&item)),
+    )
+}
+
+/// Litefin's launch params (its webOS `LaunchTargetManager`): `{itemId, play:
+/// true}` for the item to play, and the TMDB part, which Litefin falls back to
+/// when the profile can't see the item and which versions before 2.12.0 read
+/// alone. Litefin ignores an `itemId` outside `^[A-Za-z0-9-]{1,64}$`, so such
+/// an id is not sent. None opens Litefin without a title.
+pub fn launch_params(item: Option<&str>, tmdb: Option<Value>) -> Option<Value> {
+    let mut params = tmdb.unwrap_or_else(|| json!({}));
+    let routable = |id: &&str| {
+        (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if let Some(id) = item.filter(routable) {
+        params["itemId"] = json!(id);
+        params["play"] = json!(true);
+    }
+    params
+        .as_object()
+        .is_some_and(|p| !p.is_empty())
+        .then_some(params)
+}
+
+/// Index of the episode to play: the one asked for, else next up (the
+/// episode in progress, else the first one not watched, else the first).
+fn pick_episode(list: &[Value], wanted: Option<(i64, i64)>) -> Option<usize> {
+    let wanted = wanted.or_else(|| {
+        list.iter()
+            .find(|e| {
+                let (watched, share) = played(e);
+                !watched && share > 0.
+            })
+            .or_else(|| list.iter().find(|e| !played(e).0))
+            .or(list.first())
+            .map(season_number)
+    })?;
+    list.iter().position(|e| season_number(e) == wanted)
+}
+
+/// `{tmdbId, mediaType, title}`, as Litefin's webOS LaunchTargetManager reads
+/// them. Only movies and series: Litefin opens nothing else from TMDB.
+pub fn litefin_params(item: &Value) -> Option<Value> {
+    let kind = match text(item, "Type").as_str() {
+        "Movie" => "movie",
+        "Series" => "tv",
+        _ => return None,
+    };
+    let ids = item.get("ProviderIds")?;
+    let tmdb = ids
+        .get("Tmdb")
+        .or_else(|| ids.get("tmdb"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .filter(|id| *id > 0)?;
+    Some(json!({"tmdbId": tmdb, "mediaType": kind, "title": text(item, "Name")}))
+}
+
 fn play(reply: &mpsc::Sender<Response>, link: &JellyfinLink, request: PlayRequest) {
     let agent = agent();
     let Some(guid) = item_of(request.id) else {
@@ -1126,18 +1251,7 @@ fn play(reply: &mpsc::Sender<Response>, link: &JellyfinLink, request: PlayReques
         vec![]
     };
     let position = if series {
-        let wanted = request.episode.or_else(|| {
-            // Next up: the episode in progress, else the first one not watched.
-            list.iter()
-                .find(|e| {
-                    let (watched, share) = played(e);
-                    !watched && share > 0.
-                })
-                .or_else(|| list.iter().find(|e| !played(e).0))
-                .or(list.first())
-                .map(season_number)
-        });
-        let Some(i) = wanted.and_then(|w| list.iter().position(|e| season_number(e) == w)) else {
+        let Some(i) = pick_episode(&list, request.episode) else {
             return fail("No episode to play");
         };
         Some(i)
@@ -1283,6 +1397,96 @@ fn play(reply: &mpsc::Sender<Response>, link: &JellyfinLink, request: PlayReques
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn litefin_params_carry_the_tmdb_id_of_movies_and_series_only() {
+        let movie = json!({"Type": "Movie", "Name": "The Matrix", "ProviderIds": {"Tmdb": "603"}});
+        assert_eq!(
+            litefin_params(&movie),
+            Some(json!({"tmdbId": 603, "mediaType": "movie", "title": "The Matrix"}))
+        );
+        let series = json!({"Type": "Series", "Name": "Dark", "ProviderIds": {"tmdb": 70523}});
+        assert_eq!(
+            litefin_params(&series),
+            Some(json!({"tmdbId": 70523, "mediaType": "tv", "title": "Dark"}))
+        );
+        // Episodes are looked up as their series first; alone they open nothing.
+        let episode = json!({"Type": "Episode", "ProviderIds": {"Tmdb": "1"}});
+        assert_eq!(litefin_params(&episode), None);
+        for ids in [
+            json!({}),
+            json!({"Tmdb": "0"}),
+            json!({"Tmdb": "abc"}),
+            json!({"Imdb": "tt0133093"}),
+        ] {
+            assert_eq!(
+                litefin_params(&json!({"Type": "Movie", "ProviderIds": ids})),
+                None
+            );
+        }
+        assert_eq!(litefin_params(&json!({"Type": "Movie"})), None);
+    }
+
+    #[test]
+    fn litefin_launch_plays_the_item_and_keeps_the_tmdb_fallback() {
+        let tmdb = Some(json!({"tmdbId": 70523, "mediaType": "tv", "title": "Dark"}));
+        assert_eq!(
+            launch_params(Some("ep1"), tmdb.clone()),
+            Some(
+                json!({"tmdbId": 70523, "mediaType": "tv", "title": "Dark", "itemId": "ep1", "play": true})
+            )
+        );
+        assert_eq!(launch_params(None, tmdb.clone()), tmdb);
+        assert_eq!(
+            launch_params(Some("ep1"), None),
+            Some(json!({"itemId": "ep1", "play": true}))
+        );
+        assert_eq!(launch_params(None, None), None);
+        // Jellyfin GUIDs pass in both spellings; ids Litefin rejects are left out.
+        for id in [
+            "0123456789abcdef0123456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert_eq!(
+                launch_params(Some(id), None),
+                Some(json!({"itemId": id, "play": true}))
+            );
+        }
+        let long = "a".repeat(65);
+        for id in ["", "../settings", "a/b", "a b", long.as_str()] {
+            assert_eq!(launch_params(Some(id), tmdb.clone()), tmdb);
+            assert_eq!(launch_params(Some(id), None), None);
+        }
+    }
+
+    #[test]
+    fn next_up_is_the_episode_in_progress_then_the_first_unwatched() {
+        let episode = |season: i64, number: i64, played: bool, percent: f64| {
+            json!({"ParentIndexNumber": season, "IndexNumber": number,
+                "UserData": {"Played": played, "PlayedPercentage": percent}})
+        };
+        let list = vec![
+            episode(1, 1, true, 0.),
+            episode(1, 2, false, 0.),
+            episode(1, 3, false, 40.),
+        ];
+        assert_eq!(pick_episode(&list, None), Some(2));
+        assert_eq!(pick_episode(&list[..2], None), Some(1));
+        assert_eq!(pick_episode(&list, Some((1, 1))), Some(0));
+        assert_eq!(pick_episode(&list, Some((2, 1))), None);
+        assert_eq!(pick_episode(&[], None), None);
+    }
+
+    #[test]
+    fn only_listed_apps_play_jellyfin_titles() {
+        assert_eq!(external_player(""), None);
+        assert_eq!(external_player(LITEFIN_ID), Some(LITEFIN_ID));
+        assert_eq!(external_player(JELLYFIN_APP_ID), Some(JELLYFIN_APP_ID));
+        assert_eq!(external_player("com.example.other"), None);
+        assert_eq!(player_name(""), "Luma Player");
+        assert_eq!(player_name(LITEFIN_ID), "Litefin");
+        assert_eq!(player_name("com.example.other"), "Luma Player");
+    }
 
     /// Real LAN: `cargo test discover_lan -- --ignored --nocapture`.
     #[test]

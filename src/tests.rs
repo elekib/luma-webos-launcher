@@ -3460,3 +3460,79 @@ fn unsupported_saved_media_source_is_ignored_without_losing_other_settings() {
     assert_eq!(prefs.stacks[0].collection, "recent");
     assert!(prefs.luma_player);
 }
+
+#[test]
+fn jellyfin_play_with_is_saved_from_its_stack_row_and_back_steps_out_one_level() {
+    use crate::stacks::StackConfig;
+    use crate::state::{STACKS_SECTION, SettingsLevel};
+    let mut state = ready();
+    state.preferences.stacks = ["jellyfin", "plex"]
+        .into_iter()
+        .map(|source| StackConfig {
+            source: source.into(),
+            ..Default::default()
+        })
+        .collect();
+    state.stack_items = vec![vec![], vec![]];
+    state.open(2);
+    state.section = STACKS_SECTION;
+    state.server_linked(0);
+    let rows = |state: &State| {
+        controls(state)
+            .iter()
+            .filter(|c| matches!(c.target, Target::StackOpt(_)))
+            .count()
+    };
+    // Row, Card shape, Show on Home, Move up, Move down, Play with, Sign out, Remove.
+    assert_eq!(rows(&state), 8);
+    for _ in 0..5 {
+        state.direction(Direction::Down, &controls(&state));
+    }
+    assert_eq!(state.focus, Target::StackOpt(5));
+    assert!(state.activate().is_empty());
+    assert_eq!(state.settings_level, SettingsLevel::StackPlayer(0));
+    assert_eq!(state.focus, Target::StackPick(0));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.preferences.jellyfin_player, "org.litefin.app");
+    assert_eq!(state.settings_level, SettingsLevel::StackConfig(0));
+    assert_eq!(state.focus, Target::StackOpt(5));
+    // Reopened, the list starts on the saved app; Back keeps it.
+    state.activate();
+    assert_eq!(state.focus, Target::StackPick(1));
+    state.direction(Direction::Down, &controls(&state));
+    state.back();
+    assert_eq!(state.settings_level, SettingsLevel::StackConfig(0));
+    assert_eq!(state.focus, Target::StackOpt(5));
+    assert_eq!(state.preferences.jellyfin_player, "org.litefin.app");
+    // Sign out moved one row down and keeps the player choice.
+    state.preferences.jellyfin.token = "t".into();
+    state.preferences.jellyfin.server = "http://jf".into();
+    state.focus = Target::StackOpt(6);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(!state.preferences.jellyfin.linked());
+    assert_eq!(state.preferences.jellyfin_player, "org.litefin.app");
+    // Plex rows are unchanged: no Play with, Sign out stays at row 5.
+    state.back();
+    state.server_linked(1);
+    assert_eq!(rows(&state), 7);
+    state.preferences.plex.server_token = "t".into();
+    state.preferences.plex.server_uri = "http://plex".into();
+    state.focus = Target::StackOpt(5);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.settings_level, SettingsLevel::StackConfig(1));
+    assert!(!state.preferences.plex.linked());
+}
+
+#[test]
+fn saved_preferences_without_a_jellyfin_player_keep_luma_player() {
+    let prefs: Preferences = serde_json::from_value(json!({"show_app_names": false})).unwrap();
+    assert_eq!(prefs.jellyfin_player, "");
+    let saved = serde_json::to_value(Preferences {
+        jellyfin_player: "org.litefin.app".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let back: Preferences = serde_json::from_value(saved).unwrap();
+    assert_eq!(back.jellyfin_player, "org.litefin.app");
+}
