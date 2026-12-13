@@ -2456,6 +2456,9 @@ fn run() -> Result<(), String> {
     let mut signals_at = Instant::now();
     let mut retry_at = Instant::now();
     let mut signals_pending = false;
+    // Plex, Jellyfin and Games rows load at start and then every 30 minutes;
+    // None asks for the next visible frame.
+    let mut stacks_at: Option<Instant> = None;
     let initial_nav =
         view::navigation_for(&assets, state.preferences.language, state.show_smart_tab());
     let mut pill = initial_nav.items[0].x;
@@ -2820,6 +2823,10 @@ fn run() -> Result<(), String> {
             signals_pending = true;
             platform.send(Request::Signals);
         }
+        if visible && stacks_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30 * 60)) {
+            stacks_at = Some(Instant::now());
+            stacks_refresh(&mut state);
+        }
         // A failed app list retries by itself: there is no error card to press.
         if state.error.is_some() && !state.loading && retry_at.elapsed() >= Duration::from_secs(10)
         {
@@ -3108,6 +3115,10 @@ fn run() -> Result<(), String> {
                         }
                         if webos {
                             pending.push(Effect::Refresh);
+                        }
+                        // Watch progress may have moved in another app.
+                        if stacks_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(30)) {
+                            stacks_at = None;
                         }
                         // Back from the web player: media has the new watch time.
                         if let Some(id) = state.web_player_item.take()
